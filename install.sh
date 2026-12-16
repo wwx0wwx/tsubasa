@@ -32,7 +32,7 @@ set -euo pipefail
 # ---------- 默认参数 ----------
 TSUBASA_REPO="https://github.com/AFK-in-RL/tsubasa.git"
 TSUBASA_REF="v1.0.0-rc.2.5"
-BUILD_VERSION="1.3.0-rc25-quic"
+BUILD_VERSION="1.3.0-rc25-quic.1"
 FALLBACK_GO_VER="go1.27.5"
 CLIENT_DOWNLOAD_URL="https://github.com/wwx0wwx/tsubasa/releases/latest/download/YamabikoGo-rc2.5-p1-windows-amd64.zip"
 
@@ -574,7 +574,7 @@ choose_hop_range() {
     [[ -n "${HOP_RANGE}" ]] && return 0
     command -v python3 >/dev/null 2>&1 || die "自动选段需要 python3；请用 --hop <起-止> 手动指定"
 
-    local picked
+    local picked rc=0
     picked="$(python3 - "${PORT}" "${TCP_PORT}" "${HOP_SIZE}" <<'PY'
 import re, secrets, subprocess, sys
 
@@ -598,31 +598,40 @@ for flag in ("-uln", "-tln"):
 eph_lo, eph_hi = 32768, 60999
 try:
     with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
-        eph_lo, eph_hi = map(int, f.read().split())
+        eph_lo, eph_hi = map(int, f.read().split()[:2])
 except Exception:
     pass
 
-unavailable = [False] * 65536
-for p in range(0, 1024):
-    unavailable[p] = True
-for p in range(max(1024, eph_lo), min(65535, eph_hi) + 1):
-    unavailable[p] = True
-for p in occupied:
-    if 0 <= p < 65536:
+def find_runs(exclude_eph):
+    unavailable = [False] * 65536
+    for p in range(0, 1024):
         unavailable[p] = True
+    if exclude_eph:
+        for p in range(max(1024, eph_lo), min(65535, eph_hi) + 1):
+            unavailable[p] = True
+    for p in occupied:
+        if 0 <= p < 65536:
+            unavailable[p] = True
+    runs, i = [], 1024
+    while i <= 65535:
+        if unavailable[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 <= 65535 and not unavailable[j + 1]:
+            j += 1
+        if j - i + 1 >= size:
+            runs.append((i, j))
+        i = j + 1
+    return runs
 
-runs, i = [], 1024
-while i <= 65535:
-    if unavailable[i]:
-        i += 1
-        continue
-    j = i
-    while j + 1 <= 65535 and not unavailable[j + 1]:
-        j += 1
-    if j - i + 1 >= size:
-        runs.append((i, j))
-    i = j + 1
-
+runs = find_runs(True)
+overlap_eph = False
+if not runs:
+    # 某些 VPS 模板把临时端口段设成 1024-65535，严格排除后无段可用；
+    # 退而允许与临时段重叠：nft 重定向不受影响，最坏情况偶发外发连接丢包
+    runs = find_runs(False)
+    overlap_eph = True
 if not runs:
     sys.exit(1)
 
@@ -631,8 +640,11 @@ preferred = [r for r in runs if r[0] >= 10000 and r[1] <= 32767]
 lo, hi = secrets.choice(preferred or runs)
 start = lo + secrets.randbelow(hi - lo + 1 - size + 1)
 print(f"{start}-{start + size - 1}")
+sys.exit(2 if overlap_eph else 0)
 PY
-)" || die "未找到连续 ${HOP_SIZE} 个空闲 UDP 端口；请用 --hop <起-止> 手动指定"
+)" || rc=$?
+    [[ ${rc} -ne 1 ]] || die "未找到连续 ${HOP_SIZE} 个空闲 UDP 端口；请用 --hop <起-止> 或 --hop-size 手动指定"
+    [[ ${rc} -ne 2 ]] || warn "本机临时端口段覆盖了大部分端口空间，跳跃段已允许与其重叠；最坏情况偶发外发连接丢包，介意可用 --hop 手动指定"
 
     HOP_RANGE="${picked}"
     info "自动选定空闲 UDP 端口跳跃段: ${HOP_RANGE} (${HOP_SIZE} 个端口)"
