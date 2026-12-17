@@ -3,7 +3,7 @@
 # Yamabiko / Tsubasa 自建节点一键部署脚本 (v1.3.0-rc25-quic / Streams BBR)
 #
 # 功能特性:
-#   - 基于上游 AFK-in-RL/tsubasa (v1.0.0-rc.2.5) 自动应用 0 Hz 移动端空闲静默省电补丁
+#   - 基于上游 AFK-in-RL/tsubasa (v1.0.0-rc.2.5) 自动应用 QUIC 外形伪装补丁
 #   - 新增 QUIC 外形 obfs 前缀 (-obfs-prefix quic)：仅改 5 字节装饰头，零额外带宽、兼容既有客户端
 #   - 端口跳跃默认自动扫描本机空闲 UDP 端口段 (避开内核临时端口段/已占用端口/主端口)
 #   - 开启 -streams (端到端 BBR + Tail-FEC)、-multi (多设备)、-fec (HARQ)、-obfs (QUIC 形态混淆)
@@ -32,7 +32,7 @@ set -euo pipefail
 # ---------- 默认参数 ----------
 TSUBASA_REPO="https://github.com/AFK-in-RL/tsubasa.git"
 TSUBASA_REF="v1.0.0-rc.2.5"
-BUILD_VERSION="1.3.0-rc25-quic.1"
+BUILD_VERSION="1.3.0-rc25-quic.2"
 FALLBACK_GO_VER="go1.27.5"
 CLIENT_DOWNLOAD_URL="https://github.com/wwx0wwx/tsubasa/releases/latest/download/YamabikoGo-rc2.5-p1-windows-amd64.zip"
 
@@ -350,7 +350,7 @@ ensure_go() {
     ok "Go 安装完成: $(go version)"
 }
 
-# ---------- 3. 拉取源码、打 0 Hz 省电补丁并编译 ----------
+# ---------- 3. 拉取源码、打 QUIC 伪装补丁并编译 ----------
 build_or_install_binary() {
     if [[ -n "${PREBUILT_BIN}" ]]; then
         info "使用本地预编译二进制: ${PREBUILT_BIN}"
@@ -371,7 +371,7 @@ build_or_install_binary() {
     req_go="$(awk '/^go[[:space:]]+[0-9]/ {print $2; exit}' "${BUILD_TMP_DIR}/src/go.mod" || echo "1.27.3")"
     ensure_go "${req_go}"
 
-    info "应用移动端 0 Hz 空闲静默省电补丁 (Idle Quiesce)..."
+    info "应用 QUIC 外形伪装补丁..."
     python3 - "${BUILD_TMP_DIR}/src" <<'PY'
 import sys
 from pathlib import Path
@@ -386,49 +386,7 @@ def patch(rel, replacements):
         s = s.replace(old, new, 1)
     p.write_text(s)
 
-# 1. link/link.go: 单路径与多路径（含 EncodeStream）均记录最近一次真实应用数据时间戳
-p_link = root / "link/link.go"
-s_link = p_link.read_text()
-old_ld = "\tif l.ps.multi.Load() {\n\t\tl.ps.lastData.Store(time.Now().UnixNano())\n\t}"
-assert s_link.count(old_ld) >= 2, f"expected >=2 lastData blocks, got {s_link.count(old_ld)}"
-s_link = s_link.replace(old_ld, "\tl.ps.lastData.Store(time.Now().UnixNano())")
-old_rx = "\t\tif perr == nil && l.ps.multi.Load() {"
-assert old_rx in s_link, "missing rx lastData anchor"
-s_link = s_link.replace(old_rx, "\t\tif perr == nil {", 1)
-p_link.write_text(s_link)
-
-# 2. link/paths.go: 新增 SetQuietIdle()，空闲超过阈值后停止服务端主动 PathProbes
-patch("link/paths.go", [
-    ("\tlastData atomic.Int64 // unix nanoseconds of the last application datagram\n}",
-     "\tlastData   atomic.Int64 // unix nanoseconds of the last application datagram\n\tcreatedAt  int64\n\tquietAfter atomic.Int64\n}"),
-    ("func (ps *pathSet) init() {\n\tps.send[0].open = true",
-     "func (ps *pathSet) init() {\n\tps.send[0].open = true\n\tps.createdAt = time.Now().UnixNano()"),
-    ("func (l *Link) Multipath() bool { return l.ps.multi.Load() }",
-     "func (l *Link) Multipath() bool { return l.ps.multi.Load() }\n\n"
-     "func (l *Link) LastDataTime() time.Time {\n\tif ns := l.ps.lastData.Load(); ns != 0 {\n\t\treturn time.Unix(0, ns)\n\t}\n\treturn time.Time{}\n}\n\n"
-     "func (l *Link) SetQuietIdle(after time.Duration) {\n\tif after < 0 { after = 0 }\n\tl.ps.quietAfter.Store(int64(after))\n}"),
-    ("\tbusy := now.UnixNano()-ps.lastData.Load() < int64(busyFor)",
-     "\tlastData := ps.lastData.Load()\n\tbusy := lastData != 0 && now.UnixNano()-lastData < int64(busyFor)\n"
-     "\tif !busy {\n\t\tif qa := ps.quietAfter.Load(); qa > 0 {\n\t\t\tref := lastData\n\t\t\tif ref == 0 { ref = ps.createdAt }\n\t\t\tif now.UnixNano()-ref >= qa { return nil }\n\t\t}\n\t}"),
-])
-
-# 3. relay/relay.go: 服务端会话开启 5s 空闲静默（停止空闲 PathProbes 与重复 FECCFG）
-patch("relay/relay.go", [
-    ("\tpathAckInterval = 250 * time.Millisecond\n)",
-     "\tpathAckInterval = 250 * time.Millisecond\n\tserverQuietIdle = 5 * time.Second\n)"),
-    ("\tl, err := link.New(sess, cfg.Win, cfg.MaxWire, cfg.Policy)\n\tif err != nil {\n\t\ts.cfg.logf(\"link: %v\", err)\n\t\treturn\n\t}",
-     "\tl, err := link.New(sess, cfg.Win, cfg.MaxWire, cfg.Policy)\n\tif err != nil {\n\t\ts.cfg.logf(\"link: %v\", err)\n\t\treturn\n\t}\n\tl.SetQuietIdle(serverQuietIdle)"),
-    ("\tannounced := !s.cfg.FEC.HARQ",
-     "\tannounced := !s.cfg.FEC.HARQ\n\thasSentAdapt := false\n\tlastSentR := -1\n\tlastSentDataNS := int64(0)"),
-    ("\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(r, int(loss*1e6)), peer)",
-     "\t\t\tlastData := ss.link.LastDataTime()\n\t\t\tidle := lastData.IsZero() || time.Since(lastData) >= serverQuietIdle\n"
-     "\t\t\tvar lastDataNS int64\n\t\t\tif !lastData.IsZero() { lastDataNS = lastData.UnixNano() }\n"
-     "\t\t\tif hasSentAdapt && idle && r == lastSentR && lastDataNS == lastSentDataNS { continue }\n"
-     "\t\t\thasSentAdapt, lastSentR, lastSentDataNS = true, r, lastDataNS\n"
-     "\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(r, int(loss*1e6)), peer)"),
-])
-
-# 4. QUIC 外形 obfs 前缀（只改 5 字节装饰前缀内容；帧长/加密/开销不变，接收端模式无关，旧客户端可直接解码）
+# 1. QUIC 外形 obfs 前缀（只改 5 字节装饰前缀内容；帧长/加密/开销不变，接收端模式无关，旧客户端可直接解码）
 patch("internal/obfs/obfs.go", [
     ("\tModeTLS               // a TLS application-data record header\n)",
      "\tModeTLS               // a TLS application-data record header\n\tModeQUIC              // QUIC short-header look: 0x40-0x7f + 4 random bytes\n)"),
@@ -453,7 +411,7 @@ patch("cmd/tsubasa-tun/main.go", [
     ("obfs prefix for this node's egress: none|tls (the peer decodes either, so it need NOT match)",
      "obfs prefix for this node's egress: none|tls|quic (the peer decodes any, so it need NOT match)"),
 ])
-print("Idle-quiesce + QUIC-prefix patches applied cleanly.")
+print("QUIC-prefix patch applied cleanly.")
 PY
 
     # 低内存 VPS 编译保护 (避免 512M 内存机编译 OOM)
