@@ -31,10 +31,10 @@ set -euo pipefail
 
 # ---------- 默认参数 ----------
 TSUBASA_REPO="https://github.com/AFK-in-RL/tsubasa.git"
-TSUBASA_REF="v1.0.0-rc.2.5"
-BUILD_VERSION="1.3.0-rc25-quic.2"
+TSUBASA_REF="v300.07"
+BUILD_VERSION="1.3.0-v30007-quic"
 FALLBACK_GO_VER="go1.27.5"
-CLIENT_DOWNLOAD_URL="https://github.com/wwx0wwx/tsubasa/releases/latest/download/YamabikoGo-rc2.5-p1-windows-amd64.zip"
+CLIENT_DOWNLOAD_URL="https://github.com/wwx0wwx/tsubasa/releases/latest/download/YamabikoGo-300.07-p1-windows-amd64.zip"
 
 BIN_PATH="/usr/local/bin/tsubasa-tun"
 CONF_DIR="/etc/tsubasa"
