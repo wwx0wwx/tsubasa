@@ -3,7 +3,7 @@
 # Yamabiko / Tsubasa 自建节点一键部署脚本 (v1.3.0-rc25-quic / Streams BBR)
 #
 # 功能特性:
-#   - 基于上游 AFK-in-RL/tsubasa (v1.0.0-rc.2.5) 自动应用 QUIC 外形伪装补丁
+#   - 基于上游 AFK-in-RL/tsubasa (v314.67) 自动应用 QUIC 外形伪装补丁
 #   - 新增 QUIC 外形 obfs 前缀 (-obfs-prefix quic)：仅改 5 字节装饰头，零额外带宽、兼容既有客户端
 #   - 端口跳跃默认自动扫描本机空闲 UDP 端口段 (避开内核临时端口段/已占用端口/主端口)
 #   - 开启 -streams (端到端 BBR + Tail-FEC)、-multi (多设备)、-fec (HARQ)、-obfs (QUIC 形态混淆)
@@ -31,10 +31,10 @@ set -euo pipefail
 
 # ---------- 默认参数 ----------
 TSUBASA_REPO="https://github.com/AFK-in-RL/tsubasa.git"
-TSUBASA_REF="v300.07"
-BUILD_VERSION="1.3.0-v30007-quic"
+TSUBASA_REF="v314.67"
+BUILD_VERSION="1.3.0-v31467-quic"
 FALLBACK_GO_VER="go1.27.5"
-CLIENT_DOWNLOAD_URL="https://github.com/wwx0wwx/tsubasa/releases/latest/download/YamabikoGo-300.07-p1-windows-amd64.zip"
+CLIENT_DOWNLOAD_URL="https://github.com/wwx0wwx/tsubasa/releases/latest/download/YamabikoGo-314.67-p1-windows-amd64.zip"
 
 BIN_PATH="/usr/local/bin/tsubasa-tun"
 CONF_DIR="/etc/tsubasa"
@@ -392,8 +392,8 @@ patch("internal/obfs/obfs.go", [
      "\tModeTLS               // a TLS application-data record header\n\tModeQUIC              // QUIC short-header look: 0x40-0x7f + 4 random bytes\n)"),
     ("\tcase ModeTLS:\n\t\treturn \"tls\"\n\tdefault:",
      "\tcase ModeTLS:\n\t\treturn \"tls\"\n\tcase ModeQUIC:\n\t\treturn \"quic\"\n\tdefault:"),
-    ("\t} else {\n\t\t// Random prefix + nonce in one draw: no fixed bytes anywhere.\n\t\tmustRand(out[:prefixLen+nonceLen])\n\t}",
-     "\t} else if Mode(o.mode.Load()) == ModeQUIC {\n"
+    ("\tif o.Mode() == ModeTLS {\n\t\trecord(out)\n\t\tmustRand(nonce)\n\t} else {\n\t\t// Random prefix + nonce in one draw: no fixed bytes anywhere.\n\t\tmustRand(out[:prefixLen+nonceLen])\n\t}",
+     "\tif o.Mode() == ModeTLS {\n\t\trecord(out)\n\t\tmustRand(nonce)\n\t} else if o.Mode() == ModeQUIC {\n"
      "\t\t// QUIC short-header look: fixed bit set, low bits and 4-byte connection id random.\n"
      "\t\tmustRand(out[:prefixLen+nonceLen])\n"
      "\t\tout[0] = 0x40 | (out[0] & 0x3f)\n"
@@ -404,12 +404,12 @@ patch("relay/config.go", [
      "if c.ObfsPrefix != \"\" && c.ObfsPrefix != \"none\" && c.ObfsPrefix != \"tls\" && c.ObfsPrefix != \"quic\" {"),
 ])
 patch("relay/obfswire.go", [
-    ("func (c Config) obfsMode() obfs.Mode {\n\tif c.ObfsPrefix == \"tls\" {\n\t\treturn obfs.ModeTLS\n\t}\n\treturn obfs.ModePlain\n}",
-     "func (c Config) obfsMode() obfs.Mode {\n\tswitch c.ObfsPrefix {\n\tcase \"tls\":\n\t\treturn obfs.ModeTLS\n\tcase \"quic\":\n\t\treturn obfs.ModeQUIC\n\t}\n\treturn obfs.ModePlain\n}"),
+    ("func (c Config) obfsMode() obfs.Mode {\n\tif c.ObfsPrefix == \"tls\" || c.ObfsPrefix == \"\" && c.Transport == \"faketcp\" {\n\t\treturn obfs.ModeTLS\n\t}\n\treturn obfs.ModePlain\n}",
+     "func (c Config) obfsMode() obfs.Mode {\n\tif c.ObfsPrefix == \"quic\" {\n\t\treturn obfs.ModeQUIC\n\t}\n\tif c.ObfsPrefix == \"tls\" || c.ObfsPrefix == \"\" && c.Transport == \"faketcp\" {\n\t\treturn obfs.ModeTLS\n\t}\n\treturn obfs.ModePlain\n}"),
 ])
 patch("cmd/tsubasa-tun/main.go", [
-    ("obfs prefix for this node's egress: none|tls (the peer decodes either, so it need NOT match)",
-     "obfs prefix for this node's egress: none|tls|quic (the peer decodes any, so it need NOT match)"),
+    ("what a datagram begins with under the obfuscation: none, or tls, as a TLS record does.",
+     "what a datagram begins with under the obfuscation: none, tls, or quic (a QUIC short header)."),
 ])
 print("QUIC-prefix patch applied cleanly.")
 PY
